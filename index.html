@@ -185,6 +185,29 @@
         padding: 16px 20px calc(16px + env(safe-area-inset-bottom));
         background: #000;
       }
+      /* 外カメラ ⇔ 自撮りカメラの切り替え（映像の右上） */
+      .camera-switch-btn {
+        position: absolute;
+        top: calc(12px + env(safe-area-inset-top));
+        right: 12px;
+        width: 48px;
+        height: 48px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(0, 0, 0, 0.5);
+        color: #fff;
+        font-size: 24px;
+        line-height: 48px;
+        padding: 0;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .camera-switch-btn:active {
+        background: rgba(255, 255, 255, 0.3);
+      }
+      .camera-switch-btn:disabled {
+        opacity: 0.4;
+      }
       .camera-message {
         position: absolute;
         top: 20px;
@@ -541,6 +564,9 @@
         <video id="cameraVideo" autoplay playsinline muted></video>
         <!-- ズーム中の倍率（タップで等倍に戻す） -->
         <button type="button" id="cameraZoom" class="camera-zoom" onclick="setZoom(1)"></button>
+        <!-- 外カメラ ⇔ 自撮りカメラ（カメラが1つしかない端末では表示しない） -->
+        <button type="button" id="cameraSwitch" class="camera-switch-btn" onclick="switchCamera()"
+                aria-label="自撮りカメラに切り替え" style="display: none;">🔄</button>
       </div>
       <div id="cameraFlash" class="camera-flash"></div>
       <div id="cameraMessage" class="camera-message"></div>
@@ -596,7 +622,7 @@
       const MAX_EDGE = 2048;
 
       // 更新が反映されているか確認するための番号（画面の一番下に表示）
-      const APP_VERSION = '2026.10.02-2';
+      const APP_VERSION = '2026.11.13-1';
       document.getElementById('appVersion').innerText = 'ver ' + APP_VERSION;
 
       // 向き補正の確認用：撮影直後に判定の数値を表示する（確認が済んだら false に戻す）
@@ -785,19 +811,25 @@
         // 音はタップの直後でないと使えるようにならないため、カメラの準備を待つ前に用意する
         prepareShutterSound();
 
+        const session = ++cameraSession;
+        let stream;
         try {
-          cameraStream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { ideal: 'environment' },
-              width: { ideal: 4032 },
-              height: { ideal: 3024 }
-            },
-            audio: false
-          });
+          stream = await getCameraStream(cameraFacing);
         } catch (e) {
-          console.warn('カメラ起動エラー:', e);
-          cameraUnavailable = true;
-          fallbackToNativeCamera(e && e.name);
+          // 前回自撮りで閉じた場合などに備え、外カメラでもう一度試す
+          try {
+            if (cameraFacing === 'environment') throw e;
+            stream = await getCameraStream('environment');
+            cameraFacing = 'environment';
+          } catch (e2) {
+            console.warn('カメラ起動エラー:', e2);
+            cameraUnavailable = true;
+            fallbackToNativeCamera(e2 && e2.name);
+            return;
+          }
+        }
+        if (session !== cameraSession) { // 準備中に閉じられた
+          stream.getTracks().forEach(t => t.stop());
           return;
         }
 
@@ -805,16 +837,102 @@
         renderCameraStrip();
         gravity = null;
         window.addEventListener('devicemotion', onDeviceMotion);
-        const video = document.getElementById('cameraVideo');
-        video.srcObject = cameraStream;
-        setupZoom();
         lockPageZoom(true);
         document.getElementById('cameraOverlay').style.display = 'flex';
+        await attachCameraStream(stream);
+        updateCameraSwitchButton();
+      }
+
+      // ==========================================
+      // 外カメラ ⇔ 自撮りカメラの切り替え
+      // ==========================================
+      let cameraFacing = 'environment'; // 'environment' = 外カメラ / 'user' = 自撮りカメラ（ページを開いている間は覚えておく）
+      let cameraSwitching = false;
+      let cameraSession = 0; // カメラを閉じたら増やし、準備中だった処理を無効にする
+
+      function getCameraStream(facing) {
+        return navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 4032 },
+            height: { ideal: 3024 }
+          },
+          audio: false
+        });
+      }
+
+      async function attachCameraStream(stream) {
+        cameraStream = stream;
+        // 実際にどちらのカメラが開いたかを確認（端末が指定どおりにしなかった場合に備える）
+        const track = stream.getVideoTracks()[0];
+        const settings = track && track.getSettings ? track.getSettings() : {};
+        if (settings.facingMode === 'user' || settings.facingMode === 'environment') {
+          cameraFacing = settings.facingMode;
+        }
+
+        const video = document.getElementById('cameraVideo');
+        video.srcObject = stream;
+        setupZoom(); // 自撮りの映像は鏡のように左右反転して表示する（renderZoom で反映）
         try {
           await video.play();
         } catch (e) {
           // autoplay属性で再生されるため無視
         }
+      }
+
+      // カメラが2つ以上ある端末だけ切り替えボタンを出す
+      async function updateCameraSwitchButton() {
+        const btn = document.getElementById('cameraSwitch');
+        let count = 0;
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          count = devices.filter(d => d.kind === 'videoinput').length;
+        } catch (e) {
+          count = 0;
+        }
+        btn.style.display = count >= 2 ? 'block' : 'none';
+        btn.setAttribute('aria-label', cameraFacing === 'user' ? '外カメラに切り替え' : '自撮りカメラに切り替え');
+      }
+
+      async function switchCamera() {
+        if (cameraSwitching || !cameraStream) return;
+        cameraSwitching = true;
+        const btn = document.getElementById('cameraSwitch');
+        btn.disabled = true;
+
+        const session = cameraSession;
+        const next = cameraFacing === 'user' ? 'environment' : 'user';
+        // 多くのスマホは2つのカメラを同時に開けないので、先に今のカメラを止める
+        cameraStream.getTracks().forEach(t => t.stop());
+
+        let stream = null;
+        try {
+          stream = await getCameraStream(next);
+        } catch (e) {
+          console.warn('カメラ切り替えエラー:', e);
+          try {
+            stream = await getCameraStream(cameraFacing); // 元のカメラに戻す
+          } catch (e2) {
+            stream = null;
+          }
+          if (stream) showCameraMessage('カメラを切り替えられませんでした');
+        }
+
+        cameraSwitching = false;
+        btn.disabled = false;
+        if (session !== cameraSession) { // 切り替え中に「完了」で閉じられた
+          if (stream) stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+        if (!stream) {
+          closeCamera();
+          const statusDiv = document.getElementById('status');
+          statusDiv.style.color = 'red';
+          statusDiv.innerText = 'カメラを起動できませんでした。もう一度「カメラで連続撮影」を押してください。';
+          return;
+        }
+        await attachCameraStream(stream);
+        updateCameraSwitchButton();
       }
 
       function fallbackToNativeCamera(errorName) {
@@ -831,7 +949,7 @@
        */
       function takePhoto() {
         const video = document.getElementById('cameraVideo');
-        if (!video.videoWidth) {
+        if (cameraSwitching || !video.videoWidth) {
           showCameraMessage('カメラの準備中です…');
           return;
         }
@@ -929,7 +1047,9 @@
       function getCaptureRotation(vw, vh) {
         if (!/Android/i.test(navigator.userAgent)) return 0;
         const screenPortrait = window.innerHeight >= window.innerWidth;
-        const frameTop = (screenPortrait && vw > vh) ? 90 : getScreenAngle();
+        // カメラ部品の向き：外カメラはスマホの右側が上（90）、自撮りカメラは多くの機種で逆向き（左側が上 = 270）
+        const sensorTop = cameraFacing === 'user' ? 270 : 90;
+        const frameTop = (screenPortrait && vw > vh) ? sensorTop : getScreenAngle();
         return (frameTop - getPhysicalUpAngle() + 360) % 360;
       }
 
@@ -1092,6 +1212,7 @@
       }
 
       function closeCamera() {
+        cameraSession++;
         closePreview();
         window.removeEventListener('devicemotion', onDeviceMotion);
         if (cameraStream) {
@@ -1160,8 +1281,10 @@
 
       function renderZoom() {
         const f = zoomLevel / hwLevel;
+        // 自撮りカメラは鏡と同じ向き（左右反転）で表示する。保存する写真は反転しない
+        const mirror = cameraFacing === 'user' ? 'scaleX(-1) ' : '';
         document.getElementById('cameraVideo').style.transform =
-          Math.abs(f - 1) > 0.001 ? 'scale(' + f + ')' : '';
+          (mirror + (Math.abs(f - 1) > 0.001 ? 'scale(' + f + ')' : '')).trim();
 
         const badge = document.getElementById('cameraZoom');
         badge.innerText = zoomLevel.toFixed(1) + 'x';
