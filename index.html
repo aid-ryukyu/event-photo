@@ -622,7 +622,7 @@
       const MAX_EDGE = 2048;
 
       // 更新が反映されているか確認するための番号（画面の一番下に表示）
-      const APP_VERSION = '2026.11.13-1';
+      const APP_VERSION = '2026.12.15-1';
       document.getElementById('appVersion').innerText = 'ver ' + APP_VERSION;
 
       // 向き補正の確認用：撮影直後に判定の数値を表示する（確認が済んだら false に戻す）
@@ -810,8 +810,11 @@
 
         // 音はタップの直後でないと使えるようにならないため、カメラの準備を待つ前に用意する
         prepareShutterSound();
+        // iPhone：横に構えて撮った写真を正しい向きにするため、傾きの読み取りを許可してもらう（初回のみ確認が出る）
+        const motionReady = requestMotionPermission();
 
         const session = ++cameraSession;
+        await motionReady;
         let stream;
         try {
           stream = await getCameraStream(cameraFacing);
@@ -837,6 +840,7 @@
         renderCameraStrip();
         gravity = null;
         window.addEventListener('devicemotion', onDeviceMotion);
+        window.addEventListener('deviceorientation', onDeviceOrientation);
         lockPageZoom(true);
         document.getElementById('cameraOverlay').style.display = 'flex';
         await attachCameraStream(stream);
@@ -963,6 +967,8 @@
         const vh = video.videoHeight;
         const rotation = getCaptureRotation(vw, vh);
         const swapped = rotation % 180 !== 0;
+        // 画面の映像が切り出す映像に対して90°倒れて見えているか（iPhone は映像がそのまま画面に映る）
+        const dispSwapped = IS_ANDROID && swapped;
 
         // 画面上で拡大している分は、画面に見えている範囲だけを切り出す
         // （カメラ本体のズームが効いている分は映像そのものが拡大済み）
@@ -971,14 +977,14 @@
         const f = zoomLevel / hwLevel;
         if (f > 1.001) {
           const view = document.getElementById('cameraView');
-          const dispW = swapped ? vh : vw; // 画面に映っている向きでの幅・高さ
-          const dispH = swapped ? vw : vh;
+          const dispW = dispSwapped ? vh : vw; // 画面に映っている向きでの幅・高さ
+          const dispH = dispSwapped ? vw : vh;
           const fit = Math.min(view.clientWidth / dispW, view.clientHeight / dispH); // 等倍での表示倍率
           fx = Math.min(1, view.clientWidth / (dispW * fit * f));
           fy = Math.min(1, view.clientHeight / (dispH * fit * f));
         }
-        const sw = vw * (swapped ? fy : fx);
-        const sh = vh * (swapped ? fx : fy);
+        const sw = vw * (dispSwapped ? fy : fx);
+        const sh = vh * (dispSwapped ? fx : fy);
         const sx = (vw - sw) / 2;
         const sy = (vh - sh) / 2;
 
@@ -1014,9 +1020,43 @@
       // ==========================================
       let gravity = null; // スマホの傾き（上方向が +）
 
+      const IS_ANDROID = /Android/i.test(navigator.userAgent);
+      // iPad は Mac と同じ表示になることがあるため、タッチ対応の Mac も iOS とみなす
+      const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+        (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+
       function onDeviceMotion(e) {
+        if (IS_IOS) return; // iPhone は onDeviceOrientation で読む（加速度の符号が機種で揃わないため）
         const g = e.accelerationIncludingGravity;
         if (g && g.x != null && g.y != null) gravity = { x: g.x, y: g.y };
+      }
+
+      /**
+       * iPhone 用：傾きの角度（beta / gamma）から「上」の向きを求め、
+       * Android の加速度と同じ形（スマホの右が上なら x が +、上が上なら y が +）にそろえる
+       */
+      function onDeviceOrientation(e) {
+        if (!IS_IOS || e.beta == null || e.gamma == null) return;
+        const b = e.beta * Math.PI / 180;
+        const c = e.gamma * Math.PI / 180;
+        gravity = { x: -Math.cos(b) * Math.sin(c) * 9.8, y: Math.sin(b) * 9.8 };
+      }
+
+      /**
+       * iPhone では傾きを読むのに許可が必要（タップの直後に呼ぶこと）。
+       * 許可されなかったときは今までどおり補正なし（縦で保存）
+       */
+      let motionPermission = null; // null = まだ聞いていない
+      function requestMotionPermission() {
+        if (!IS_IOS || motionPermission !== null) return Promise.resolve();
+        const DOE = window.DeviceOrientationEvent;
+        if (!DOE || typeof DOE.requestPermission !== 'function') {
+          motionPermission = 'granted'; // 古い iOS は許可不要
+          return Promise.resolve();
+        }
+        return DOE.requestPermission()
+          .then(r => { motionPermission = r; })
+          .catch(() => { motionPermission = 'denied'; });
       }
 
       /**
@@ -1045,11 +1085,12 @@
        * - 画面が縦なのに映像が横長：カメラ部品の向き（スマホの右側が上）のまま届いている
        */
       function getCaptureRotation(vw, vh) {
-        if (!/Android/i.test(navigator.userAgent)) return 0;
+        if (!IS_ANDROID && !IS_IOS) return 0;
         const screenPortrait = window.innerHeight >= window.innerWidth;
         // カメラ部品の向き：外カメラはスマホの右側が上（90）、自撮りカメラは多くの機種で逆向き（左側が上 = 270）
+        // iPhone は映像が常に画面の向きで届くので、この補正はしない
         const sensorTop = cameraFacing === 'user' ? 270 : 90;
-        const frameTop = (screenPortrait && vw > vh) ? sensorTop : getScreenAngle();
+        const frameTop = (IS_ANDROID && screenPortrait && vw > vh) ? sensorTop : getScreenAngle();
         return (frameTop - getPhysicalUpAngle() + 360) % 360;
       }
 
@@ -1215,6 +1256,7 @@
         cameraSession++;
         closePreview();
         window.removeEventListener('devicemotion', onDeviceMotion);
+        window.removeEventListener('deviceorientation', onDeviceOrientation);
         if (cameraStream) {
           cameraStream.getTracks().forEach(t => t.stop());
           cameraStream = null;
