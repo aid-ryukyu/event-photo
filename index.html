@@ -577,8 +577,8 @@
           <img id="cameraLastThumb" alt="">
           <span id="cameraCount"></span>
         </div>
-        <!-- ontouchstart は iPhone で押している間の表示（:active）を効かせるため -->
-        <button type="button" class="shutter-btn" onclick="takePhoto()" ontouchstart="" aria-label="撮影"></button>
+        <!-- 撮影は触れた瞬間（pointerdown）に行う。ontouchstart は iPhone で押している間の表示（:active）を効かせるため -->
+        <button type="button" id="shutterBtn" class="shutter-btn" ontouchstart="" aria-label="撮影"></button>
         <button type="button" class="camera-done-btn" onclick="closeCamera()">完了</button>
       </div>
 
@@ -622,7 +622,7 @@
       const MAX_EDGE = 2048;
 
       // 更新が反映されているか確認するための番号（画面の一番下に表示）
-      const APP_VERSION = '2026.12.15-1';
+      const APP_VERSION = '2026.12.31-1';
       document.getElementById('appVersion').innerText = 'ver ' + APP_VERSION;
 
       // 向き補正の確認用：撮影直後に判定の数値を表示する（確認が済んだら false に戻す）
@@ -948,19 +948,194 @@
         document.getElementById('cameraInput').click();
       }
 
-      /**
-       * シャッター：現在の映像を1枚の写真としてギャラリーに追加
-       */
-      function takePhoto() {
+      // ==========================================
+      // シャッター
+      // 触れた瞬間から数コマを見比べ、いちばんブレていないコマを1枚だけ保存する
+      // ==========================================
+      const BURST_MS = 300;    // コマを集める最長時間（ミリ秒）
+      const BURST_FRAMES = 5;  // 見比べる最大コマ数
+      const BURST_MARGIN = 1.05; // 後のコマに替えるのは、これ以上くっきりしているときだけ（押した瞬間を優先）
+      const SHARPNESS_EDGE = 800; // くっきり度を調べるときの長辺
+
+      let capturing = false;     // コマを集めている最中
+      let captureQueued = false; // その間にもう一度押された
+      let pendingShots = 0;      // まだギャラリーに入っていない枚数
+      let saveChain = Promise.resolve(); // JPEGへの変換は撮った順に1枚ずつ
+
+      const shutterBtn = document.getElementById('shutterBtn');
+      let shutterPressTimer = null;
+      let shutterPressed = false; // pointerdown で撮影済み（続く click では撮らない）
+      shutterBtn.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        clearTimeout(shutterPressTimer); // 前回の片付けが、今回の印を消さないように
+        shutterPressed = true;
+        takePhoto();
+      });
+      ['pointerup', 'pointercancel'].forEach((type) => {
+        window.addEventListener(type, () => {
+          clearTimeout(shutterPressTimer);
+          shutterPressTimer = setTimeout(() => { shutterPressed = false; }, 400);
+        });
+      });
+      // キーボードや読み上げ機能など、click だけが届く操作でも撮れるようにする
+      shutterBtn.addEventListener('click', () => {
+        prepareShutterSound(); // iPhone で音が止められていた場合、指を離したときに再開できる
+        if (shutterPressed) {
+          shutterPressed = false;
+          return;
+        }
+        takePhoto();
+      });
+
+      async function takePhoto() {
         const video = document.getElementById('cameraVideo');
         if (cameraSwitching || !video.videoWidth) {
           showCameraMessage('カメラの準備中です…');
           return;
         }
+        if (capturing) {
+          captureQueued = true;
+          return;
+        }
+        capturing = true;
+        captureQueued = false;
+        const session = cameraSession;
+        const timeStr = formatDate(new Date());
 
-        // 画像の変換に少し時間がかかるので、音を先に鳴らす
-        playShutterSound();
+        try {
+          playShutterSound();
+          const frames = await captureFrames(video, session);
 
+          // 撮れた合図。見比べや変換を待たずに光らせる
+          const flash = document.getElementById('cameraFlash');
+          flash.classList.add('on');
+          setTimeout(() => flash.classList.remove('on'), 80);
+
+          pendingShots++;
+          saveChain = saveChain
+            .then(() => saveShot(frames, timeStr, session))
+            .catch((e) => {
+              console.warn('写真の保存エラー:', e);
+              showCameraMessage('写真を保存できませんでした。もう一度撮ってください');
+            })
+            .then(() => { pendingShots--; });
+        } catch (e) {
+          console.warn('撮影エラー:', e);
+          showCameraMessage('撮影できませんでした。もう一度押してください');
+        } finally {
+          capturing = false;
+        }
+        if (captureQueued && session === cameraSession) takePhoto();
+      }
+
+      /**
+       * 押した瞬間から数コマを切り出す（見比べるのは後回しにして、集める間隔を詰める）
+       */
+      async function captureFrames(video, session) {
+        const g = getCaptureGeometry(video);
+        const start = performance.now();
+        const frames = [drawFrame(video, g, document.createElement('canvas'))];
+        // 続けて何枚も撮って変換が追いつかないときは、メモリを使いすぎないよう1コマだけにする
+        const limit = pendingShots >= 2 ? 1 : BURST_FRAMES;
+
+        while (frames.length < limit) {
+          await waitNextFrame(video);
+          if (performance.now() - start > BURST_MS) break;
+          // 途中で閉じた・切り替えた・向きが変わったときは、それまでのコマから選ぶ
+          if (session !== cameraSession || cameraSwitching ||
+              video.videoWidth !== g.vw || video.videoHeight !== g.vh) break;
+          frames.push(drawFrame(video, g, document.createElement('canvas')));
+        }
+        return frames;
+      }
+
+      // 画面の更新やボタン操作を先に通す
+      const yieldToScreen = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
+
+      /**
+       * いちばんくっきりしたコマを返す（ほかのコマのメモリはすぐ手放す）
+       */
+      async function pickSharpest(frames) {
+        let best = frames[0];
+        if (frames.length === 1) return best;
+        let bestScore = getSharpness(best);
+        for (let i = 1; i < frames.length; i++) {
+          await yieldToScreen();
+          const score = getSharpness(frames[i]);
+          let loser = frames[i];
+          if (score > bestScore * BURST_MARGIN) {
+            loser = best;
+            best = frames[i];
+            bestScore = score;
+          }
+          loser.width = loser.height = 0;
+        }
+        return best;
+      }
+
+      // 次のコマを待つ。到着の通知が来ない・遅い端末でも、FRAME_WAIT_MS で先へ進む
+      const FRAME_WAIT_MS = 70;
+      function waitNextFrame(video) {
+        return new Promise((resolve) => {
+          const timer = setTimeout(resolve, FRAME_WAIT_MS);
+          if (!video.requestVideoFrameCallback) return;
+          video.requestVideoFrameCallback(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+
+      /**
+       * くっきり度：隣り合う点の明るさの差が大きいほど高い（ブレると差が小さくなる）
+       */
+      let sharpnessCanvas = null;
+      function getSharpness(source) {
+        if (!sharpnessCanvas) sharpnessCanvas = document.createElement('canvas');
+        const scale = Math.min(1, SHARPNESS_EDGE / Math.max(source.width, source.height));
+        const w = Math.max(2, Math.round(source.width * scale));
+        const h = Math.max(2, Math.round(source.height * scale));
+        if (sharpnessCanvas.width !== w) sharpnessCanvas.width = w;
+        if (sharpnessCanvas.height !== h) sharpnessCanvas.height = h;
+        const ctx = sharpnessCanvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(source, 0, 0, w, h);
+        const px = ctx.getImageData(0, 0, w, h).data;
+        const row = w * 4;
+        let sum = 0;
+        for (let y = 0; y < h - 1; y++) {
+          for (let x = 0; x < w - 1; x++) {
+            const i = y * row + x * 4 + 1; // 緑の値を明るさとして使う
+            const dx = px[i + 4] - px[i];
+            const dy = px[i + row] - px[i];
+            sum += dx * dx + dy * dy;
+          }
+        }
+        return sum;
+      }
+
+      /**
+       * 集めたコマから1枚を選び、JPEGにしてギャラリーに追加
+       */
+      async function saveShot(frames, timeStr, session) {
+        await yieldToScreen(50); // 撮れた合図の光を先に表示させる
+        const canvas = await pickSharpest(frames);
+        await yieldToScreen();
+        const data = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+        canvas.width = canvas.height = 0;
+
+        pushGalleryItem(data, 'image/jpeg', timeStr);
+        if (session !== cameraSession) { // 変換中に「完了」で閉じられた
+          renderGallery();
+          return;
+        }
+        cameraShots.push(galleryList[galleryList.length - 1].id);
+        renderCameraStrip();
+      }
+
+      /**
+       * 切り出す範囲と回転を決める
+       */
+      function getCaptureGeometry(video) {
         // Android では画面に正しい向きで映っていても、切り出すとカメラ部品の向き（横）のままになる。
         // そのときはスマホの傾きに合わせて回転する
         const vw = video.videoWidth;
@@ -991,28 +1166,26 @@
         const scale = Math.min(1, MAX_EDGE / Math.max(sw, sh));
         const dw = Math.round(sw * scale);
         const dh = Math.round(sh * scale);
-        const canvas = document.createElement('canvas');
-        canvas.width = swapped ? dh : dw;
-        canvas.height = swapped ? dw : dh;
-        const ctx = canvas.getContext('2d');
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate(rotation * Math.PI / 180);
-        ctx.drawImage(video, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
-        const data = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+        const outW = swapped ? dh : dw;
+        const outH = swapped ? dw : dh;
 
         if (SHOW_ROTATION_DEBUG) {
           const g = gravity ? 'x' + gravity.x.toFixed(1) + ' y' + gravity.y.toFixed(1) : 'なし';
           showCameraMessage('映像' + vw + '×' + vh + ' / 画面' + window.innerWidth + '×' + window.innerHeight +
-            ' / 傾き ' + g + ' / 回転' + rotation + '° / 保存' + canvas.width + '×' + canvas.height, 6000);
+            ' / 傾き ' + g + ' / 回転' + rotation + '° / 保存' + outW + '×' + outH, 6000);
         }
 
-        pushGalleryItem(data, 'image/jpeg', formatDate(new Date()));
-        cameraShots.push(galleryList[galleryList.length - 1].id);
-        renderCameraStrip();
+        return { vw, vh, rotation, sx, sy, sw, sh, dw, dh, outW, outH };
+      }
 
-        const flash = document.getElementById('cameraFlash');
-        flash.classList.add('on');
-        setTimeout(() => flash.classList.remove('on'), 80);
+      function drawFrame(video, g, canvas) {
+        canvas.width = g.outW; // 大きさを入れ直すと中身と向きもリセットされる
+        canvas.height = g.outH;
+        const ctx = canvas.getContext('2d');
+        ctx.translate(g.outW / 2, g.outH / 2);
+        ctx.rotate(g.rotation * Math.PI / 180);
+        ctx.drawImage(video, g.sx, g.sy, g.sw, g.sh, -g.dw / 2, -g.dh / 2, g.dw, g.dh);
+        return canvas;
       }
 
       // ==========================================
