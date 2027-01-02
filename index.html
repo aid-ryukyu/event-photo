@@ -419,6 +419,94 @@
         cursor: pointer;
       }
 
+      /* 動画の撮影 */
+      .video-time {
+        position: absolute;
+        top: calc(16px + env(safe-area-inset-top));
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(0, 0, 0, 0.6);
+        color: #fff;
+        padding: 6px 14px;
+        border-radius: 16px;
+        font-size: 16px;
+        font-weight: bold;
+        white-space: nowrap;
+        pointer-events: none;
+      }
+      .video-time.recording {
+        background: #d93025;
+      }
+      .record-btn {
+        width: 72px;
+        height: 72px;
+        border-radius: 50%;
+        background: #000;
+        border: 5px solid #fff;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .record-btn::before {
+        content: '';
+        width: 54px;
+        height: 54px;
+        border-radius: 50%;
+        background: #d93025;
+        transition: all 0.15s;
+      }
+      /* 録画中は四角（停止）になる */
+      .record-btn.recording::before {
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+      }
+      .record-btn:disabled {
+        opacity: 0.4;
+      }
+      .video-close-btn {
+        width: 80px;
+        background: #5f6368;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        padding: 12px 0;
+        font-size: 16px;
+        font-weight: bold;
+        cursor: pointer;
+      }
+      .video-close-btn:disabled,
+      .camera-preview-btns button:disabled {
+        opacity: 0.4;
+      }
+      .video-review-note {
+        padding: 10px 20px 0;
+        color: #fff;
+        font-size: 14px;
+        font-weight: bold;
+        text-align: center;
+        min-height: 20px;
+      }
+      .video-review-note.error {
+        color: #ff8a80;
+      }
+      .video-rotate-btn {
+        position: absolute;
+        top: calc(12px + env(safe-area-inset-top));
+        right: 12px;
+        background: rgba(0, 0, 0, 0.6);
+        color: #fff;
+        border: none;
+        border-radius: 16px;
+        padding: 10px 14px;
+        font-size: 14px;
+        font-weight: bold;
+        cursor: pointer;
+      }
+
       /* ギャラリー表示の設定 */
       .gallery-header {
         font-size: 14px;
@@ -537,6 +625,7 @@
           <button type="button" class="custom-file-btn" onclick="openCamera()">📷 カメラで連続撮影</button>
           <!-- 連続撮影モードが使えない端末用（失敗時のみ表示） -->
           <label for="cameraInput" id="nativeCameraLabel" class="custom-file-btn secondary" style="display: none;">📷 標準カメラで撮影（1枚ずつ）</label>
+          <button type="button" class="custom-file-btn secondary" onclick="openVideo()">🎥 動画を撮る（20秒まで）</button>
           <label for="albumInput" class="custom-file-btn secondary">🖼 アルバムから選択（複数可）</label>
           <input type="file" id="cameraInput" class="hidden-file-input" accept="image/*" capture="environment" onchange="addFilesToGallery(this)">
           <input type="file" id="albumInput" class="hidden-file-input" accept="image/*" multiple onchange="addFilesToGallery(this)">
@@ -592,6 +681,35 @@
       </div>
     </div>
 
+    <!-- 動画の撮影 -->
+    <div id="videoOverlay" class="camera-overlay" style="display: none;">
+      <!-- 撮影中の画面 -->
+      <div id="videoLiveView" class="camera-view">
+        <video id="videoLive" autoplay playsinline muted></video>
+        <div id="videoTime" class="video-time"></div>
+        <button type="button" id="videoSwitch" class="camera-switch-btn" onclick="switchVideoCamera()"
+                aria-label="カメラを切り替え" style="display: none;">🔄</button>
+      </div>
+      <div id="videoLiveControls" class="camera-controls">
+        <button type="button" id="videoCloseBtn" class="video-close-btn" onclick="closeVideo()">閉じる</button>
+        <button type="button" id="recordBtn" class="record-btn" onclick="toggleRecording()" aria-label="録画を始める"></button>
+        <span style="width: 80px;"></span>
+      </div>
+
+      <!-- 撮ったあとの確認画面 -->
+      <div id="videoReviewView" class="camera-view" style="display: none;">
+        <video id="videoReview" controls playsinline></video>
+        <button type="button" id="videoRotateBtn" class="video-rotate-btn" onclick="rotateVideo()">↻ 向きを直す</button>
+      </div>
+      <div id="videoReviewControls" style="display: none;">
+        <div id="videoReviewNote" class="video-review-note"></div>
+        <div class="camera-preview-btns">
+          <button type="button" id="videoRetakeBtn" class="preview-back-btn" onclick="retakeVideo()">撮り直す</button>
+          <button type="button" id="videoSaveBtn" class="viewer-select-btn" onclick="saveVideo()">保存する</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 一時保存ギャラリーの拡大表示 -->
     <div id="galleryViewer" class="gallery-viewer" style="display: none;">
       <div class="viewer-top">
@@ -622,7 +740,7 @@
       const MAX_EDGE = 2048;
 
       // 更新が反映されているか確認するための番号（画面の一番下に表示）
-      const APP_VERSION = '2026.12.31-1';
+      const APP_VERSION = '2027.01.02-1';
       document.getElementById('appVersion').innerText = 'ver ' + APP_VERSION;
 
       // 向き補正の確認用：撮影直後に判定の数値を表示する（確認が済んだら false に戻す）
@@ -1257,14 +1375,23 @@
        * - 通常：映像の上端 = 画面の上端（アプリは縦固定なので、横に構えると映像が倒れる）
        * - 画面が縦なのに映像が横長：カメラ部品の向き（スマホの右側が上）のまま届いている
        */
-      function getCaptureRotation(vw, vh) {
+      function getCaptureRotation(vw, vh, pose = getPose()) {
         if (!IS_ANDROID && !IS_IOS) return 0;
-        const screenPortrait = window.innerHeight >= window.innerWidth;
+        const screenPortrait = pose.screenPortrait;
         // カメラ部品の向き：外カメラはスマホの右側が上（90）、自撮りカメラは多くの機種で逆向き（左側が上 = 270）
         // iPhone は映像が常に画面の向きで届くので、この補正はしない
         const sensorTop = cameraFacing === 'user' ? 270 : 90;
-        const frameTop = (IS_ANDROID && screenPortrait && vw > vh) ? sensorTop : getScreenAngle();
-        return (frameTop - getPhysicalUpAngle() + 360) % 360;
+        const frameTop = (IS_ANDROID && screenPortrait && vw > vh) ? sensorTop : pose.screenAngle;
+        return (frameTop - pose.up + 360) % 360;
+      }
+
+      // 今の構え方（動画では録画を始めた時点のものを覚えておき、撮り終わってから使う）
+      function getPose() {
+        return {
+          screenPortrait: window.innerHeight >= window.innerWidth,
+          screenAngle: getScreenAngle(),
+          up: getPhysicalUpAngle()
+        };
       }
 
       // ==========================================
@@ -2020,6 +2147,401 @@
           if (!res.ok) throw new Error('通信エラー (' + res.status + ')');
           return res.json();
         });
+      }
+
+      // ==========================================
+      // 動画の撮影（保存先はいつも「動画_編集前」。写真の保存先の選択とは関係ない）
+      // このあとパソコンの「動画を15秒にする」で、最初の15秒に編集される
+      // ==========================================
+      const VIDEO_MAX_SEC = 20;            // この秒数で自動的に止まる
+      const VIDEO_BITS = 8000000;          // 画質（1秒あたりのデータ量）。iPad の標準カメラと同じくらい
+      const AUDIO_BITS = 128000;
+      const MAX_VIDEO_BYTES = 30 * 1024 * 1024; // コード.gs の MAX_VIDEO_BYTES と合わせる
+      const VIDEO_TYPES = [                // 上から順に、使えるものを選ぶ
+        'video/mp4;codecs=avc1.640028,mp4a.40.2',
+        'video/mp4;codecs=avc1.4D0028,mp4a.40.2',
+        'video/mp4',
+        'video/webm;codecs=vp9,opus',
+        'video/webm'
+      ];
+
+      let videoStream = null;
+      let videoRecorder = null;
+      let videoBusy = false;    // カメラの準備中・録画の仕上げ中・送信中
+      let videoSession = 0;     // 画面を閉じたら増やし、準備中だった処理を無効にする
+      let videoTimer = null;
+      let videoBlob = null;     // 撮り終わって、まだ保存していない動画
+      let videoUrl = null;
+      let videoTimeStr = '';
+      const $v = (id) => document.getElementById(id);
+
+      async function openVideo() {
+        if (videoBusy || videoStream || videoBlob) return;
+        const statusDiv = $v('status');
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+          statusDiv.style.color = 'red';
+          statusDiv.innerText = 'この端末では、このアプリで動画を撮れません。';
+          return;
+        }
+        prepareShutterSound();
+        const motionReady = requestMotionPermission(); // タップの直後に呼ぶ必要がある
+        statusDiv.innerText = '';
+        gravity = null;
+        window.addEventListener('devicemotion', onDeviceMotion);
+        window.addEventListener('deviceorientation', onDeviceOrientation);
+        lockPageZoom(true);
+        showVideoScreen('live');
+        $v('videoTime').innerText = '準備中…';
+        $v('videoOverlay').style.display = 'flex';
+        const session = ++videoSession;
+        await motionReady;
+        if (session !== videoSession) return; // 許可を待つ間に閉じられた
+        await startVideoCamera();
+      }
+
+      async function getVideoStream(facing) {
+        const video = {
+          facingMode: { ideal: facing },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 }
+        };
+        // 通話用の音の加工は、歌や拍手が不自然になるので切る
+        const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
+        try {
+          return await navigator.mediaDevices.getUserMedia({ video, audio });
+        } catch (e) {
+          // マイクだけ使えない場合は、音なしで撮れるようにする
+          return navigator.mediaDevices.getUserMedia({ video, audio: false });
+        }
+      }
+
+      async function startVideoCamera() {
+        const session = ++videoSession;
+        videoBusy = true;
+        showVideoScreen('live');
+        $v('videoTime').innerText = '準備中…';
+        let stream;
+        try {
+          stream = await getVideoStream(cameraFacing);
+        } catch (e) {
+          console.warn('動画カメラ起動エラー:', e);
+          if (session !== videoSession) return;
+          videoBusy = false;
+          hideVideoOverlay();
+          $v('status').style.color = 'red';
+          $v('status').innerText = 'カメラを起動できませんでした。カメラとマイクの許可を確認してください。' +
+            (e && e.name ? '（' + e.name + '）' : '');
+          return;
+        }
+        if (session !== videoSession) { // 準備中に閉じられた
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+        videoStream = stream;
+        const settings = stream.getVideoTracks()[0].getSettings();
+        if (settings.facingMode === 'user' || settings.facingMode === 'environment') cameraFacing = settings.facingMode;
+        const live = $v('videoLive');
+        live.srcObject = stream;
+        live.style.transform = cameraFacing === 'user' ? 'scaleX(-1)' : ''; // 自撮りは鏡のように見せる（保存する動画は反転しない）
+        try { await live.play(); } catch (e) { /* autoplay で再生される */ }
+        let cameras = 0;
+        try {
+          cameras = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput').length;
+        } catch (e) { /* 切り替えボタンを出さないだけ */ }
+        if (session !== videoSession) return;
+        videoBusy = false;
+        $v('videoSwitch').style.display = cameras >= 2 ? 'block' : 'none';
+        $v('videoSwitch').disabled = false;
+        $v('recordBtn').disabled = false;
+        $v('videoTime').innerText = stream.getAudioTracks().length
+          ? '最大 ' + VIDEO_MAX_SEC + ' 秒'
+          : '最大 ' + VIDEO_MAX_SEC + ' 秒（マイクが使えないため音なし）';
+      }
+
+      function stopVideoCamera() {
+        if (videoStream) videoStream.getTracks().forEach(t => t.stop());
+        videoStream = null;
+        $v('videoLive').srcObject = null;
+      }
+
+      async function switchVideoCamera() {
+        if (videoBusy || videoRecorder) return;
+        cameraFacing = cameraFacing === 'user' ? 'environment' : 'user';
+        stopVideoCamera(); // 多くのスマホは2つのカメラを同時に開けない
+        await startVideoCamera();
+      }
+
+      // 撮影中（live）と確認（review）の画面を切り替える
+      function showVideoScreen(name) {
+        const live = name === 'live';
+        $v('videoLiveView').style.display = live ? '' : 'none';
+        $v('videoLiveControls').style.display = live ? '' : 'none';
+        $v('videoReviewView').style.display = live ? 'none' : '';
+        $v('videoReviewControls').style.display = live ? 'none' : '';
+        if (live) {
+          $v('recordBtn').disabled = true;
+          $v('recordBtn').classList.remove('recording');
+          $v('recordBtn').setAttribute('aria-label', '録画を始める');
+          $v('videoTime').classList.remove('recording');
+          $v('videoCloseBtn').disabled = false;
+          $v('videoSwitch').style.display = 'none';
+        }
+      }
+
+      function toggleRecording() {
+        if (videoRecorder) stopRecording();
+        else if (!videoBusy && videoStream) startRecording();
+      }
+
+      function startRecording() {
+        const chunks = [];
+        let recorder;
+        try {
+          const type = VIDEO_TYPES.find(t => MediaRecorder.isTypeSupported(t));
+          recorder = new MediaRecorder(videoStream, Object.assign(
+            { videoBitsPerSecond: VIDEO_BITS, audioBitsPerSecond: AUDIO_BITS }, type ? { mimeType: type } : {}));
+          recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+          recorder.onerror = (e) => console.warn('録画エラー:', e.error || e);
+          playShutterSound(); // 撮り始めたことが周りにわかるように鳴らす
+          recorder.start();
+        } catch (e) {
+          console.warn('録画開始エラー:', e);
+          $v('videoTime').innerText = '録画を始められませんでした';
+          return;
+        }
+        const pose = getPose();
+        const startedAt = Date.now();
+        videoTimeStr = formatDate(new Date());
+        videoRecorder = recorder;
+        recorder.onstop = () => finishRecording(new Blob(chunks, { type: recorder.mimeType || 'video/mp4' }), pose);
+
+        $v('recordBtn').classList.add('recording');
+        $v('recordBtn').setAttribute('aria-label', '録画を止める');
+        $v('videoTime').classList.add('recording');
+        $v('videoSwitch').style.display = 'none';
+        $v('videoCloseBtn').disabled = true; // 録画中に誤って閉じないように
+        const tick = () => {
+          const sec = (Date.now() - startedAt) / 1000;
+          $v('videoTime').innerText = '● ' + Math.min(VIDEO_MAX_SEC, Math.floor(sec)) + ' / ' + VIDEO_MAX_SEC + ' 秒';
+          if (sec >= VIDEO_MAX_SEC) stopRecording();
+        };
+        tick();
+        videoTimer = setInterval(tick, 100);
+      }
+
+      function stopRecording() {
+        clearInterval(videoTimer);
+        if (!videoRecorder || videoBusy) return;
+        videoBusy = true;
+        $v('recordBtn').disabled = true;
+        $v('videoTime').innerText = '仕上げ中…';
+        if (videoRecorder.state !== 'inactive') videoRecorder.stop(); // 続きは onstop → finishRecording
+      }
+
+      // 電話の着信やアプリの切り替えで画面が隠れたら、そこまでで止めて残す
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden && videoRecorder) stopRecording();
+      });
+
+      async function finishRecording(blob, pose) {
+        clearInterval(videoTimer); // カメラが途中で切れて、自動で止まった場合もここに来る
+        videoBusy = true;
+        videoRecorder = null;
+        stopVideoCamera();
+        if (!blob.size) {
+          await startVideoCamera();
+          $v('videoTime').innerText = '録画できませんでした。もう一度撮ってください';
+          return;
+        }
+        videoBlob = blob;
+        showVideoScreen('review');
+        setVideoNote('確認中…');
+        setReviewButtons(false);
+        let size = await showReviewVideo();
+        if (size) {
+          const rotation = getCaptureRotation(size.w, size.h, pose);
+          if (rotation) {
+            const fixed = await rotateMp4(videoBlob, rotation);
+            if (fixed) {
+              videoBlob = fixed;
+              await showReviewVideo();
+            }
+          }
+        }
+        // 向きは mp4 の中の「回転の印」で直すため、mp4 以外ではボタンを出さない
+        $v('videoRotateBtn').style.display = (await rotateMp4(videoBlob, 0)) ? '' : 'none';
+        videoBusy = false;
+        setReviewButtons(true);
+        setVideoNote('再生して確認できます（' + (videoBlob.size / 1024 / 1024).toFixed(1) + 'MB）');
+      }
+
+      // 撮った動画を確認画面に出し、見た目の大きさを返す（読めなければ null）
+      function showReviewVideo() {
+        const el = $v('videoReview');
+        if (videoUrl) URL.revokeObjectURL(videoUrl);
+        videoUrl = URL.createObjectURL(videoBlob);
+        return new Promise((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            el.onloadeddata = el.onerror = null;
+            resolve(el.videoWidth ? { w: el.videoWidth, h: el.videoHeight } : null);
+          };
+          const timer = setTimeout(done, 4000);
+          el.onloadeddata = el.onerror = done;
+          el.preload = 'auto';
+          el.src = videoUrl;
+          el.load();
+        });
+      }
+
+      function setVideoNote(text, isError) {
+        $v('videoReviewNote').innerText = text;
+        $v('videoReviewNote').classList.toggle('error', !!isError);
+      }
+
+      function setReviewButtons(enabled) {
+        ['videoRetakeBtn', 'videoSaveBtn', 'videoRotateBtn'].forEach(id => { $v(id).disabled = !enabled; });
+      }
+
+      async function rotateVideo() {
+        if (videoBusy || !videoBlob) return;
+        videoBusy = true;
+        setReviewButtons(false);
+        const fixed = await rotateMp4(videoBlob, 90);
+        if (fixed) {
+          videoBlob = fixed;
+          await showReviewVideo();
+        }
+        videoBusy = false;
+        setReviewButtons(true);
+      }
+
+      /**
+       * mp4 の「回転の印」（tkhd の行列）を、今の向きから時計回りに deg 度だけ進める。
+       * 映像そのものは作り直さないので、画質は落ちず、すぐ終わる。mp4 でなければ null
+       */
+      async function rotateMp4(blob, deg) {
+        try {
+          const bytes = new Uint8Array(await readFileAsArrayBuffer(blob));
+          const view = new DataView(bytes.buffer);
+          const boxes = (start, end) => {
+            const list = [];
+            for (let p = start; p + 8 <= end;) {
+              let size = view.getUint32(p);
+              let head = 8;
+              if (size === 1) { size = view.getUint32(p + 8) * 4294967296 + view.getUint32(p + 12); head = 16; }
+              if (size === 0) size = end - p;
+              if (size < head || p + size > end) break;
+              list.push({ type: String.fromCharCode(...bytes.subarray(p + 4, p + 8)), start: p + head, end: p + size });
+              p += size;
+            }
+            return list;
+          };
+          const moov = boxes(0, bytes.length).find(b => b.type === 'moov');
+          if (!moov) return null;
+          let found = false;
+          for (const trak of boxes(moov.start, moov.end).filter(b => b.type === 'trak')) {
+            const tkhd = boxes(trak.start, trak.end).find(b => b.type === 'tkhd');
+            if (!tkhd) continue;
+            const m = tkhd.start + (bytes[tkhd.start] === 1 ? 52 : 40); // 行列の位置
+            const w = view.getInt32(m + 36);
+            const h = view.getInt32(m + 40);
+            if (!w || !h) continue; // 音声のトラック
+            found = true;
+            if (!deg) continue;
+            const now = Math.round(Math.atan2(view.getInt32(m + 4), view.getInt32(m)) / (Math.PI / 2)) * 90;
+            const a = ((now + deg) % 360 + 360) % 360;
+            const cos = a === 0 ? 1 : a === 180 ? -1 : 0;
+            const sin = a === 90 ? 1 : a === 270 ? -1 : 0;
+            const one = 0x10000;
+            [cos * one, sin * one, 0, -sin * one, cos * one, 0,
+              a === 90 ? h : a === 180 ? w : 0, a === 180 ? h : a === 270 ? w : 0, 0x40000000]
+              .forEach((v, i) => view.setInt32(m + i * 4, v));
+          }
+          return found ? new Blob([bytes], { type: blob.type }) : null;
+        } catch (e) {
+          console.warn('向きの書き換えエラー:', e);
+          return null;
+        }
+      }
+
+      function discardVideo() {
+        const el = $v('videoReview');
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+        if (videoUrl) URL.revokeObjectURL(videoUrl);
+        videoUrl = null;
+        videoBlob = null;
+      }
+
+      async function retakeVideo() {
+        if (videoBusy || !confirm('この動画を消して、撮り直しますか？')) return;
+        discardVideo();
+        await startVideoCamera();
+      }
+
+      async function saveVideo() {
+        if (videoBusy || !videoBlob) return;
+        if (videoBlob.size > MAX_VIDEO_BYTES) {
+          setVideoNote('動画が大きすぎて保存できません。短めに撮り直してください。', true);
+          return;
+        }
+        videoBusy = true;
+        setReviewButtons(false);
+        $v('videoReview').pause();
+        const startedAt = Date.now();
+        const tick = () => setVideoNote('保存中… ' + Math.floor((Date.now() - startedAt) / 1000) + '秒（画面を閉じないでください）');
+        tick();
+        const timer = setInterval(tick, 1000);
+        try {
+          const data = await readFileAsDataURL(videoBlob);
+          const res = await sendVideo({ data: data.slice(data.indexOf('base64,') + 7), fileName: videoTimeStr });
+          if (!res.success) throw new Error(res.message);
+          discardVideo();
+          hideVideoOverlay();
+          $v('status').style.color = 'green';
+          $v('status').innerText = '動画を「動画_編集前」に保存しました！';
+        } catch (e) {
+          // 動画は消さずに残すので、そのまま押し直せる
+          setVideoNote('保存できませんでした。もう一度「保存する」を押してください。（' + e.message + '）', true);
+          setReviewButtons(true);
+        } finally {
+          clearInterval(timer);
+          videoBusy = false;
+        }
+      }
+
+      function sendVideo(video) {
+        if (window.google && google.script && google.script.run) {
+          return new Promise((resolve, reject) => {
+            google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).uploadVideo(video);
+          });
+        }
+        return fetch(GAS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ video: video })
+        }).then((res) => {
+          if (!res.ok) throw new Error('通信エラー ' + res.status);
+          return res.json();
+        });
+      }
+
+      function closeVideo() {
+        if (videoRecorder) return;
+        videoSession++;
+        videoBusy = false;
+        stopVideoCamera();
+        hideVideoOverlay();
+      }
+
+      function hideVideoOverlay() {
+        window.removeEventListener('devicemotion', onDeviceMotion);
+        window.removeEventListener('deviceorientation', onDeviceOrientation);
+        lockPageZoom(false);
+        $v('videoOverlay').style.display = 'none';
       }
     </script>
   </body>
