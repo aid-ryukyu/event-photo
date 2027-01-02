@@ -507,6 +507,47 @@
         cursor: pointer;
       }
 
+      /* 動画の送信状況（トップ画面） */
+      .video-queue-item {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 10px 12px;
+        margin-bottom: 8px;
+        border-radius: 4px;
+        background: #e8f0fe;
+        font-size: 14px;
+      }
+      .video-queue-item span {
+        flex: 1 1 100%;
+      }
+      .video-queue-item.failed {
+        background: #fce8e6;
+        color: #b3261e;
+      }
+      .video-queue-item.done {
+        background: #e6f4ea;
+        color: #137333;
+        font-weight: bold;
+      }
+      .video-queue-item button {
+        flex: 1;
+        padding: 10px 0;
+        border: 1px solid #dadce0;
+        border-radius: 4px;
+        background: #fff;
+        color: #333;
+        font-size: 14px;
+        font-weight: bold;
+        cursor: pointer;
+      }
+      .video-queue-item button.retry {
+        border: none;
+        background: #1a73e8;
+        color: #fff;
+      }
+
       /* ギャラリー表示の設定 */
       .gallery-header {
         font-size: 14px;
@@ -631,6 +672,9 @@
           <input type="file" id="albumInput" class="hidden-file-input" accept="image/*" multiple onchange="addFilesToGallery(this)">
         </div>
 
+        <!-- 動画の送信状況（送信は裏で行い、その間も撮影できる） -->
+        <div id="videoQueue" aria-live="polite"></div>
+
         <!-- 一時保存ギャラリー表示エリア -->
         <div id="galleryContainer" style="display: none;">
           <div class="gallery-header">
@@ -740,7 +784,7 @@
       const MAX_EDGE = 2048;
 
       // 更新が反映されているか確認するための番号（画面の一番下に表示）
-      const APP_VERSION = '2027.01.02-1';
+      const APP_VERSION = '2027.01.02-2';
       document.getElementById('appVersion').innerText = 'ver ' + APP_VERSION;
 
       // 向き補正の確認用：撮影直後に判定の数値を表示する（確認が済んだら false に戻す）
@@ -2167,7 +2211,7 @@
 
       let videoStream = null;
       let videoRecorder = null;
-      let videoBusy = false;    // カメラの準備中・録画の仕上げ中・送信中
+      let videoBusy = false;    // カメラの準備中・録画の仕上げ中
       let videoSession = 0;     // 画面を閉じたら増やし、準備中だった処理を無効にする
       let videoTimer = null;
       let videoBlob = null;     // 撮り終わって、まだ保存していない動画
@@ -2482,36 +2526,149 @@
         await startVideoCamera();
       }
 
-      async function saveVideo() {
+      function saveVideo() {
         if (videoBusy || !videoBlob) return;
         if (videoBlob.size > MAX_VIDEO_BYTES) {
           setVideoNote('動画が大きすぎて保存できません。短めに撮り直してください。', true);
           return;
         }
-        videoBusy = true;
-        setReviewButtons(false);
-        $v('videoReview').pause();
-        const startedAt = Date.now();
-        const tick = () => setVideoNote('保存中… ' + Math.floor((Date.now() - startedAt) / 1000) + '秒（画面を閉じないでください）');
-        tick();
-        const timer = setInterval(tick, 1000);
+        videoQueue.push({ id: ++videoQueueId, blob: videoBlob, name: videoTimeStr, state: 'waiting', startedAt: 0, error: '' });
+        discardVideo();
+        hideVideoOverlay();
+        pumpVideoQueue();
+      }
+
+      // ==========================================
+      // 動画の送信（裏で1本ずつ送る。送信中も撮影や写真の送信ができる）
+      // ※ 動画はこの画面の中だけにあるので、送り終わる前にアプリを閉じると消える
+      // ==========================================
+      const VIDEO_SEND_TIMEOUT = 5 * 60 * 1000; // これ以上返事がなければ失敗とみなす
+      let videoQueue = [];      // state: waiting（順番待ち） / sending（送信中） / failed（失敗）
+      let videoQueueId = 0;
+      let videoSending = false;
+      let videoDoneCount = 0;   // アプリを開いてから保存できた本数
+      let videoWakeLock = null;
+
+      async function pumpVideoQueue() {
+        renderVideoQueue();
+        if (videoSending) return; // 終わったら次を自動で送る
+        videoSending = true;
+        keepScreenOn();
+        const timer = setInterval(renderVideoQueue, 1000);
         try {
-          const data = await readFileAsDataURL(videoBlob);
-          const res = await sendVideo({ data: data.slice(data.indexOf('base64,') + 7), fileName: videoTimeStr });
-          if (!res.success) throw new Error(res.message);
-          discardVideo();
-          hideVideoOverlay();
-          $v('status').style.color = 'green';
-          $v('status').innerText = '動画を「動画_編集前」に保存しました！';
-        } catch (e) {
-          // 動画は消さずに残すので、そのまま押し直せる
-          setVideoNote('保存できませんでした。もう一度「保存する」を押してください。（' + e.message + '）', true);
-          setReviewButtons(true);
+          let item;
+          while ((item = videoQueue.find(v => v.state === 'waiting'))) {
+            item.state = 'sending';
+            item.startedAt = Date.now();
+            renderVideoQueue();
+            try {
+              const data = await readFileAsDataURL(item.blob);
+              const res = await sendVideo({ data: data.slice(data.indexOf('base64,') + 7), fileName: item.name });
+              if (!res.success) throw new Error(res.message);
+              videoQueue = videoQueue.filter(v => v !== item);
+              videoDoneCount++;
+            } catch (e) {
+              console.warn('動画の送信エラー:', e);
+              item.state = 'failed'; // 動画は残すので、押し直せば送れる
+              item.error = (e && e.name === 'AbortError') ? '時間がかかりすぎました' : (e && e.message) || '通信エラー';
+            }
+          }
         } finally {
           clearInterval(timer);
-          videoBusy = false;
+          videoSending = false;
+          releaseScreen();
+          renderVideoQueue();
         }
       }
+
+      function renderVideoQueue() {
+        const box = $v('videoQueue');
+        const rows = videoQueue.map((item) => {
+          // 20270102_143005 → 14:30
+          const name = item.name.slice(9, 11) + ':' + item.name.slice(11, 13) + ' の動画';
+          const text = item.state === 'failed' ? '⚠ ' + name + 'を保存できませんでした（' + item.error + '）'
+            : item.state === 'sending' ? '⏫ ' + name + 'を送信中… ' + Math.floor((Date.now() - item.startedAt) / 1000) + '秒'
+            : '⏳ ' + name + 'は順番待ちです';
+          return { key: item.id + item.state, state: item.state, text, id: item.id };
+        });
+        if (videoQueue.some(v => v.state !== 'failed')) {
+          rows.push({ key: 'note', state: 'note', text: '続けて撮影できます。送信が終わるまで、アプリを閉じたり、他のアプリに切り替えたりしないでください。' });
+        }
+        if (videoDoneCount) {
+          rows.push({ key: 'done', state: 'done', text: '✅ 動画を' + videoDoneCount + '本、「動画_編集前」に保存しました' });
+        }
+
+        // 秒数が進むだけのときは文字だけ替える（ボタンを作り直すと、押している途中で反応しなくなるため）
+        const key = rows.map(r => r.key).join();
+        if (box.dataset.key !== key) {
+          box.dataset.key = key;
+          box.textContent = '';
+          rows.forEach((r) => {
+            const div = document.createElement('div');
+            div.className = 'video-queue-item ' + r.state;
+            div.appendChild(document.createElement('span'));
+            if (r.state === 'failed') {
+              [['もう一度送る', 'retry', retryVideo], ['🗑 削除', '', deleteQueuedVideo]].forEach(([label, cls, fn]) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = cls;
+                btn.innerText = label;
+                btn.onclick = () => fn(r.id);
+                div.appendChild(btn);
+              });
+            }
+            box.appendChild(div);
+          });
+        }
+        rows.forEach((r, i) => {
+          const span = box.children[i].firstChild;
+          if (span.textContent !== r.text) span.textContent = r.text;
+        });
+      }
+
+      function retryVideo(id) {
+        const item = videoQueue.find(v => v.id === id && v.state === 'failed');
+        if (!item) return;
+        item.state = 'waiting';
+        pumpVideoQueue();
+      }
+
+      function deleteQueuedVideo(id) {
+        const item = videoQueue.find(v => v.id === id && v.state === 'failed');
+        if (!item || !confirm('この動画はまだ保存されていません。削除しますか？')) return;
+        videoQueue = videoQueue.filter(v => v !== item);
+        renderVideoQueue();
+      }
+
+      // 送信中に画面が自動で消えると送信が止まることがあるため、終わるまで点けておく（対応している端末だけ）
+      async function keepScreenOn() {
+        if (!navigator.wakeLock || videoWakeLock || document.hidden) return;
+        try {
+          const lock = await navigator.wakeLock.request('screen');
+          if (!videoSending || videoWakeLock) { // 待つ間に送信が終わった
+            lock.release().catch(() => {});
+            return;
+          }
+          videoWakeLock = lock;
+          lock.addEventListener('release', () => { if (videoWakeLock === lock) videoWakeLock = null; });
+        } catch (e) { /* 省電力モードなど。点けておけないだけで送信はできる */ }
+      }
+
+      function releaseScreen() {
+        if (videoWakeLock) videoWakeLock.release().catch(() => {});
+        videoWakeLock = null;
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && videoSending) keepScreenOn(); // 画面を離れると解除されるので、戻ったら点け直す
+      });
+
+      // まだ保存していない動画があるときに閉じようとしたら確認を出す（iPhone では出ないことがある）
+      window.addEventListener('beforeunload', (e) => {
+        if (!videoQueue.length && !videoBlob) return;
+        e.preventDefault();
+        e.returnValue = '';
+      });
 
       function sendVideo(video) {
         if (window.google && google.script && google.script.run) {
@@ -2519,14 +2676,17 @@
             google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).uploadVideo(video);
           });
         }
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), VIDEO_SEND_TIMEOUT);
         return fetch(GAS_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ video: video })
+          body: JSON.stringify({ video: video }),
+          signal: abort.signal
         }).then((res) => {
           if (!res.ok) throw new Error('通信エラー ' + res.status);
           return res.json();
-        });
+        }).finally(() => clearTimeout(timer));
       }
 
       function closeVideo() {
